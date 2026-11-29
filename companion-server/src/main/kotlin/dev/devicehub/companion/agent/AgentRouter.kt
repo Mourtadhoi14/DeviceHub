@@ -1,5 +1,6 @@
 package dev.devicehub.companion.agent
 
+import dev.devicehub.domain.security.AgentToken
 import dev.devicehub.domain.security.PairingTokens
 import dev.devicehub.link.LinkAck
 import dev.devicehub.link.LinkContract
@@ -24,16 +25,41 @@ data class AgentIdentity(
     val firmware: String? = null,
 )
 
-/** Storage the server needs. Implemented by Android storage and by in-memory test doubles. */
+/**
+ * Storage the server needs. Implemented by Android storage and by in-memory test doubles.
+ *
+ * Only token digests are stored, together with the client that obtained them and their expiry.
+ * Implementations must treat a stored token as invalid once `expiresAt` is reached.
+ */
 interface AgentStorage {
-    fun storeTokenHash(hash: String)
-    fun hasTokenHash(hash: String): Boolean
+    fun storeToken(token: AgentToken)
+
+    /** Returns the stored record for a digest, expired or not; callers enforce expiry. */
+    fun findToken(hash: String): AgentToken?
+
+    fun touchToken(hash: String, usedAt: Long)
+
+    fun revokeToken(hash: String): Int
+
+    /** Revokes every token issued to [clientId]. Used for rotation on re-pairing. */
+    fun revokeClient(clientId: String): Int
+
+    /** Revokes every token: the local "unpair everything" action. Returns how many were active. */
+    fun revokeAll(): Int
+
+    /** Non-expired tokens. */
+    fun tokens(now: Long): List<AgentToken>
+
+    /** Drops expired records; returns how many were removed. */
+    fun pruneExpired(now: Long): Int
+
     fun saveReceivedFile(fileName: String, content: ByteArray, senderId: String?): Long
     fun receivedFileCount(): Int
 }
 
 interface AgentEvents {
     fun onPairingRequested(pin: String, clientName: String, expiresInSeconds: Int)
+    fun onPairingCompleted(clientName: String)
     fun onFileReceived(fileName: String, bytes: Long)
 }
 
@@ -52,8 +78,13 @@ data class PendingPairing(
  * Security properties enforced here:
  *  - Pairing requires a PIN generated on this device and shown to the local user.
  *  - Only a SHA-256 digest of the issued token is stored.
+ *  - Tokens expire ([PairingTokens.TOKEN_TTL_MS]) and are rotated when the same client re-pairs.
+ *  - Revoked and expired tokens are rejected with 401, never silently accepted.
  *  - File names are sanitized; uploads are capped; the sender must present a valid token.
  *  - Unsupported capabilities return 501 instead of pretending to work.
+ *
+ * Expiry, rotation and revocation are local policies: no wire field was added, so the protocol
+ * stays v1 and older clients keep working.
  */
 class AgentRouter(
     private val identity: AgentIdentity,
@@ -66,8 +97,13 @@ class AgentRouter(
     private val startedAt = clock()
     private val requestCounter = AtomicInteger(0)
 
+    init {
+        storage.pruneExpired(clock())
+    }
+
     val requestsServed: Int get() = requestCounter.get()
     val pendingCount: Int get() = pending.size
+    val activeTokenCount: Int get() = storage.tokens(clock()).size
 
     fun handle(request: HttpRequest): HttpResponse {
         requestCounter.incrementAndGet()
@@ -153,20 +189,27 @@ class AgentRouter(
         }
 
         pending.remove(payload.pairingId)
-        val token = PairingTokens.generateToken()
-        storage.storeTokenHash(PairingTokens.hashToken(token))
+        val now = clock()
+        storage.pruneExpired(now)
+        // Rotation: a new pairing replaces every token previously issued to this client.
+        storage.revokeClient(payload.clientId)
+        val issued = PairingTokens.issueToken(
+            clientId = payload.clientId,
+            clientName = payload.clientName.ifBlank { pendingPairing.clientName }.take(80),
+            now = now,
+        )
+        storage.storeToken(issued.record)
+        events.onPairingCompleted(issued.record.clientName)
         val result = LinkPairResult(
             deviceId = identity.id,
-            token = token,
+            token = issued.token,
             capabilities = capable.sorted(),
         )
         return HttpResponse.json(200, LinkJson.encodeToString(LinkPairResult.serializer(), result))
     }
 
     private fun remote(request: HttpRequest): HttpResponse {
-        if (!authorized(request)) {
-            return error(401, "unauthorized", "Jeton d'appairage requis.")
-        }
+        authorize(request)?.let { return it }
         return error(
             501,
             "remote_unavailable",
@@ -175,9 +218,7 @@ class AgentRouter(
     }
 
     private fun upload(request: HttpRequest): HttpResponse {
-        if (!authorized(request)) {
-            return error(401, "unauthorized", "Jeton d'appairage requis.")
-        }
+        authorize(request)?.let { return it }
         if ("files" !in capable) {
             return error(501, "files_unavailable", "Ce compagnon n'accepte pas de fichiers.")
         }
@@ -197,9 +238,19 @@ class AgentRouter(
         return HttpResponse.json(201, LinkJson.encodeToString(LinkAck.serializer(), ack))
     }
 
-    private fun authorized(request: HttpRequest): Boolean {
-        val token = request.bearerToken() ?: return false
-        return storage.hasTokenHash(PairingTokens.hashToken(token))
+    /** Returns an error response when the request is not allowed, `null` when it is. */
+    private fun authorize(request: HttpRequest): HttpResponse? {
+        val token = request.bearerToken()
+            ?: return error(401, "unauthorized", "Jeton d'appairage requis.")
+        val now = clock()
+        val record = storage.findToken(PairingTokens.hashToken(token))
+            ?: return error(401, "unauthorized", "Jeton inconnu : ré-appairez l'appareil.")
+        if (record.isExpired(now)) {
+            storage.revokeToken(record.hash)
+            return error(401, "token_expired", "Jeton expiré : ré-appairez l'appareil.")
+        }
+        storage.touchToken(record.hash, now)
+        return null
     }
 
     private fun error(status: Int, code: String, message: String): HttpResponse {

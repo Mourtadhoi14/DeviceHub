@@ -81,4 +81,44 @@ echo "upload with reserved name -> HTTP $STATUS (attendu 400)"
 [ "$STATUS" = "400" ]
 
 echo "health after upload: $(curl -fsS "http://127.0.0.1:$PORT/dh/v1/health")"
-echo "OK — agent de référence conforme au protocole."
+
+# Rotation: pairing the same client again must revoke the previous token.
+CHALLENGE2=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+  -d '{"clientId":"cli-test","clientName":"Smoke Test"}' \
+  "http://127.0.0.1:$PORT/dh/v1/pair/request")
+PAIRING_ID2=$(printf '%s' "$CHALLENGE2" | json pairingId)
+PIN2=$(grep -o 'Code PIN : [0-9]\{6\}' "$LOG" | tail -1 | grep -o '[0-9]\{6\}')
+RESULT2=$(curl -fsS -X POST -H 'Content-Type: application/json' \
+  -d "{\"pairingId\":\"$PAIRING_ID2\",\"pin\":\"$PIN2\",\"clientId\":\"cli-test\",\"clientName\":\"Smoke Test\"}" \
+  "http://127.0.0.1:$PORT/dh/v1/pair/confirm")
+TOKEN2=$(printf '%s' "$RESULT2" | json token)
+[ -n "$TOKEN2" ] && [ "$TOKEN2" != "$TOKEN" ]
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOKEN" \
+  --data-binary 'x' "http://127.0.0.1:$PORT/dh/v1/files?name=old.txt")
+echo "re-pairing revokes the previous token -> HTTP $STATUS (attendu 401)"
+[ "$STATUS" = "401" ]
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOKEN2" \
+  --data-binary 'x' "http://127.0.0.1:$PORT/dh/v1/files?name=new.txt")
+echo "rotated token still works -> HTTP $STATUS (attendu 201)"
+[ "$STATUS" = "201" ]
+
+# Revocation from the command line, on a stopped agent (state is read at startup).
+kill "$AGENT_PID" 2>/dev/null || true
+wait "$AGENT_PID" 2>/dev/null || true
+REVOKED=$(node companion-agent/agent.mjs --revoke-all)
+echo "revoke-all: $REVOKED"
+node companion-agent/agent.mjs --port "$PORT" --no-beacon --files-dir "$TMP/files" --name "Test Agent" >"$LOG" 2>&1 &
+AGENT_PID=$!
+for _ in $(seq 1 50); do
+  if curl -fsS "http://127.0.0.1:$PORT/dh/v1/info" >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer $TOKEN2" \
+  --data-binary 'x' "http://127.0.0.1:$PORT/dh/v1/files?name=after-revoke.txt")
+echo "revoked token -> HTTP $STATUS (attendu 401)"
+[ "$STATUS" = "401" ]
+
+PAIRINGS=$(node companion-agent/agent.mjs --list-pairings)
+echo "list-pairings: $PAIRINGS"
+
+echo "OK — agent de référence conforme au protocole, jetons à durée de vie et révocables."

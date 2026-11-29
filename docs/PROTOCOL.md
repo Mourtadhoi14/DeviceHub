@@ -45,6 +45,20 @@ Authorization: Bearer <token>
 Le jeton est une valeur opaque de 256 bits remise une seule fois. Le récepteur ne conserve qu'un
 digest SHA-256 du jeton et compare en temps constant. Un jeton invalide ou absent donne `401`.
 
+**Durée de vie et révocation (politique locale, sans changement de protocole).** Le protocole v1
+ne transporte aucune métadonnée de jeton ; la politique est appliquée aux deux bouts :
+
+- un jeton expire **30 jours** après l'appairage ; un jeton expiré donne `401 token_expired` ;
+- appairer de nouveau le même `clientId` révoque le jeton précédent avant d'en délivrer un
+  nouveau (rotation) : un client n'a qu'un jeton utilisable à la fois ;
+- le récepteur propose une révocation locale globale (Android : Réglages du serveur compagnon ;
+  agent Node : `--revoke-all` ou suppression de l'état) ;
+- l'application arrête de présenter un jeton une heure avant son expiration, pour ré-appairer
+  avant d'être refusée.
+
+Ces règles ne changent ni le format ni les routes : un client v1 ancien continue d'interagir
+normalement, il est simplement refusé à l'expiration.
+
 ## 3. Routes
 
 | Méthode | Chemin | Auth | Rôle |
@@ -148,9 +162,9 @@ Règles imposées au récepteur :
 { "error": "bad_pin", "message": "Code PIN incorrect." }
 ```
 
-Codes utilisés : `bad_request`, `unauthorized`, `bad_pin`, `pairing_expired`, `too_many_attempts`,
-`not_found`, `method_not_allowed`, `bad_name`, `too_large`, `truncated`, `files_unavailable`,
-`remote_unavailable`, `upload_failed`.
+Codes utilisés : `bad_request`, `unauthorized`, `token_expired`, `bad_pin`, `pairing_expired`,
+`too_many_attempts`, `not_found`, `method_not_allowed`, `bad_name`, `too_large`, `truncated`,
+`files_unavailable`, `remote_unavailable`, `upload_failed`.
 
 ## 5. Cycle typique
 

@@ -63,6 +63,8 @@ fun SettingsScreen(
     var showPluginDialog by remember { mutableStateOf(false) }
     val semantic = DeviceHubTheme.semantic
 
+    LaunchedEffect(Unit) { viewModel.refreshPairings() }
+
     LaunchedEffect(state.openUrl) {
         val url = state.openUrl ?: return@LaunchedEffect
         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
@@ -169,6 +171,7 @@ fun SettingsScreen(
                     "Adresse",
                     state.server.localAddress?.let { "http://$it:${state.server.port}" } ?: "—",
                 )
+                KeyValueRow("Appairages actifs", state.server.activePairings.toString())
                 state.server.lastError?.let { error ->
                     Spacer(Modifier.height(6.dp))
                     InlineBanner(text = error, tone = BannerTone.DANGER)
@@ -184,9 +187,19 @@ fun SettingsScreen(
                     OutlinedButton(onClick = viewModel::acknowledgePairing) { Text("J'ai noté le code") }
                 }
                 Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = viewModel::revokePairings,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(DevIcons.lock, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Révoquer les appairages")
+                }
+                Spacer(Modifier.height(8.dp))
                 Text(
                     text = "L'appairage exige toujours le PIN affiché ici, puis un jeton stocké dans " +
-                        "le Keystore. Aucun appareil n'est autorisé automatiquement.",
+                        "le Keystore. Aucun appareil n'est autorisé automatiquement. Un jeton expire au " +
+                        "bout de 30 jours ; ré-appairer un appareil remplace son ancien jeton.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

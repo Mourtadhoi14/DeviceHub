@@ -64,6 +64,15 @@ Tests JVM (rapides, sans émulateur) :
 ./gradlew :domain:test :integrations:api:test :integrations:playstation:test :companion-server:test
 ```
 
+Tests instrumentés de fumée (nécessitent un appareil ou un émulateur API 36, non exécutés dans la
+CI) :
+
+```bash
+./gradlew :app:assembleDebugAndroidTest
+# puis, sur un appareil/émulateur connecté :
+./gradlew :app:connectedDebugAndroidTest
+```
+
 > **Broches de version assumées** : AGP 8.13.2 / Gradle 8.14.3 / Kotlin 2.2.21 / Hilt 2.57.2.
 > Les versions AndroidX publiées après octobre 2025 (core 1.19, lifecycle 2.11, navigation 2.10,
 > hilt-navigation-compose 1.4) exigent AGP 9.1 et `compileSdk 37` ; elles sont donc volontairement
@@ -92,7 +101,7 @@ Test de bout en bout du protocole (info, PIN, jeton, upload, refus) :
 - Un appareil découvert n'est **jamais** considéré comme autorisé : l'appairage exige un PIN
   affiché sur l'appareil cible, puis un jeton porteur de 256 bits.
 - L'émetteur chiffre les jetons avec Android Keystore (AES-GCM) ; le récepteur ne stocke qu'un
-  digest SHA-256.
+  digest SHA-256. Les jetons expirent au bout de 30 jours et sont révocables localement.
 - HTTP en clair sur le LAN en v1 : à traiter comme une limite de sécurité assumée, détaillée dans
   [`docs/SECURITY.md`](docs/SECURITY.md) et [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
 

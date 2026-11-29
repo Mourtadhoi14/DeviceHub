@@ -57,6 +57,12 @@ lancé un scan ou un ajout manuel (exception : la sonde UDP PlayStation, déclen
 - Côté récepteur (`AgentRouter`, `companion-agent`), seul `SHA-256(jeton)` est conservé, comparé en
   temps constant.
 - Le désappairage supprime le jeton local et, côté agent Android, son digest.
+- Les jetons sont à durée de vie limitée (30 jours) ; un ré-appairage du même client révoque le
+  jeton précédent (rotation). La révocation locale (Android : Réglages du serveur compagnon ;
+  agent Node : `--revoke-all`) efface tous les jetons. Aucun champ de protocole n'a changé.
+- La télécommande (`POST /dh/v1/remote`) est implémentée par l'agent Node quand un injecteur
+  système est disponible ; le serveur compagnon Android ne l'implémente pas et ne déclare pas
+  `remote`.
 
 ## 5. Couche de présentation
 
@@ -115,5 +121,8 @@ streamés (`ProgressRequestBody` → `Flow<TransferState>`), jamais chargés en 
 | `:integrations:playstation` | JVM | Parsing du statut XML de la console |
 | `:companion-server` | JVM + sockets réels | Routage, PIN, jetons, refus 401, upload, noms dangereux, limites |
 
-Les tests sont volontairement JVM : ils s'exécutent en quelques secondes et ne nécessitent ni
-émulateur ni appareil. Aucun test instrumenté n'est fourni à ce stade (voir `LIMITATIONS.md`).
+Les tests JVM s'exécutent en quelques secondes et ne nécessitent ni émulateur ni appareil. Quatre
+smoke tests instrumentés (`app/src/androidTest`) couvrent la base Room sur appareil, le stockage
+de jetons avec expiration/rotation/révocation, le démarrage du service compagnon avec sonde HTTP
+et la navigation entre onglets ; ils nécessitent un appareil ou un émulateur API 36 et ne sont
+pas exécutés dans la CI (voir `LIMITATIONS.md`).

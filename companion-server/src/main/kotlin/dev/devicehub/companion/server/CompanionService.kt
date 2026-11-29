@@ -60,7 +60,13 @@ class CompanionService : Service() {
         if (server == null) {
             startServer(port)
         } else {
-            stateHolder.update { it.copy(status = CompanionServerStatus.RUNNING, port = server?.boundPort ?: port) }
+            stateHolder.update {
+            it.copy(
+                status = CompanionServerStatus.RUNNING,
+                port = server?.boundPort ?: port,
+                activePairings = AndroidAgentStorage(this).tokens(System.currentTimeMillis()).size,
+            )
+        }
         }
         return START_STICKY
     }
@@ -82,6 +88,7 @@ class CompanionService : Service() {
     private fun startServer(requestedPort: Int) {
         stateHolder.update { it.copy(status = CompanionServerStatus.STARTING, port = requestedPort, lastError = null) }
         val storage = AndroidAgentStorage(this)
+        storage.pruneExpired(System.currentTimeMillis())
         val events = object : AgentEvents {
             override fun onPairingRequested(pin: String, clientName: String, expiresInSeconds: Int) {
                 stateHolder.update {
@@ -93,6 +100,19 @@ class CompanionService : Service() {
                 postNotification(
                     title = "Demande d'appairage DeviceHub",
                     text = "Code : $pin — demandé par $clientName. Valable $expiresInSeconds s.",
+                )
+            }
+
+            override fun onPairingCompleted(clientName: String) {
+                val active = runCatching {
+                    AndroidAgentStorage(this@CompanionService).tokens(System.currentTimeMillis()).size
+                }.getOrDefault(0)
+                stateHolder.update {
+                    it.copy(activePairings = active, pendingPairingPin = null, pendingPairingExpiresInSeconds = null)
+                }
+                postNotification(
+                    title = "Appareil appairé",
+                    text = "$clientName peut maintenant accéder à ce compagnon. Jeton valable 30 jours.",
                 )
             }
 
@@ -144,6 +164,7 @@ class CompanionService : Service() {
                     status = CompanionServerStatus.RUNNING,
                     port = bound,
                     localAddress = localIpv4(),
+                    activePairings = storage.tokens(System.currentTimeMillis()).size,
                     lastError = null,
                 )
             }

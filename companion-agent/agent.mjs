@@ -6,12 +6,19 @@
  * Android app. Zero dependencies, Node.js >= 18.
  *
  * Implemented for real: discovery beacon (UDP 47894), info, health, PIN pairing,
- * authenticated file reception. System input injection is NOT implemented and is
- * reported as unavailable (HTTP 501) instead of being faked.
+ * authenticated file reception, and system input injection (remote control) when a
+ * supported injector is available (xdotool/wtype on Linux, SendInput on Windows,
+ * osascript on macOS). Otherwise `remote` is not advertised and the route 501s.
+ *
+ * Token policy (local, no wire change): tokens expire after 30 days, pairing the same
+ * client again rotates (revokes) its previous token, and `--revoke-all` clears every
+ * pairing. `--list-pairings` shows who currently holds a token.
  *
  * Usage:
  *   node agent.mjs [--name "Studio PC"] [--port 8787] [--platform linux]
  *                  [--files-dir ~/DeviceHub] [--no-files] [--no-beacon]
+ *   node agent.mjs --list-pairings
+ *   node agent.mjs --revoke-all
  */
 import http from "node:http";
 import dgram from "node:dgram";
@@ -20,6 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFileSync, execSync } from "node:child_process";
 
 const PROTOCOL_VERSION = 1;
 const DEFAULT_PORT = 8787;
@@ -28,6 +36,9 @@ const BEACON_MAGIC = "DEVICEHUB1";
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
 const PAIRING_TTL_MS = 120_000;
 const MAX_PIN_ATTEMPTS = 5;
+const TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
+// State files written before token metadata existed only hold bare digests.
+const LEGACY_TOKEN_GRACE_MS = 24 * 3600 * 1000;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -62,21 +73,50 @@ function defaultPlatform() {
 // ---------------------------------------------------------------------------
 // Persistent identity + trusted token digests
 // ---------------------------------------------------------------------------
+function normaliseToken(entry, now) {
+  if (!entry || typeof entry !== "object") return null;
+  if (typeof entry.hash !== "string" || !/^[0-9a-f]{64}$/.test(entry.hash)) return null;
+  const issuedAt = Number.isFinite(entry.issuedAt) ? entry.issuedAt : now;
+  return {
+    hash: entry.hash,
+    clientId: typeof entry.clientId === "string" ? entry.clientId : "unknown",
+    clientName: typeof entry.clientName === "string" ? entry.clientName : "appareil inconnu",
+    issuedAt,
+    expiresAt: Number.isFinite(entry.expiresAt) ? entry.expiresAt : issuedAt + TOKEN_TTL_MS,
+    lastUsedAt: Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : null,
+  };
+}
+
 function loadState() {
+  const now = Date.now();
   try {
     const raw = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const tokens = (Array.isArray(raw.tokens) ? raw.tokens : [])
+      .map((entry) => normaliseToken(entry, now))
+      .filter((token) => token && token.expiresAt > now);
+    for (const hash of Array.isArray(raw.tokenHashes) ? raw.tokenHashes : []) {
+      const migrated = normaliseToken(
+        {
+          hash,
+          clientId: "legacy-v1",
+          clientName: "appairage v1 (sans métadonnées)",
+          issuedAt: now,
+          expiresAt: now + LEGACY_TOKEN_GRACE_MS,
+        },
+        now,
+      );
+      if (migrated && !tokens.some((token) => token.hash === migrated.hash)) tokens.push(migrated);
+    }
     return {
       id: typeof raw.id === "string" && raw.id.length >= 8 ? raw.id : crypto.randomUUID(),
       name:
         typeof raw.name === "string" && raw.name.trim()
           ? raw.name.trim()
           : option("--name", os.hostname()),
-      tokenHashes: Array.isArray(raw.tokenHashes)
-        ? raw.tokenHashes.filter((hash) => typeof hash === "string")
-        : [],
+      tokens,
     };
   } catch {
-    return { id: crypto.randomUUID(), name: option("--name", os.hostname()), tokenHashes: [] };
+    return { id: crypto.randomUUID(), name: option("--name", os.hostname()), tokens: [] };
   }
 }
 
@@ -85,14 +125,78 @@ const state = loadState();
 if (option("--name")) state.name = option("--name").slice(0, 60);
 persistState();
 
+// Local pairing administration. Stop a running agent first: state is read at startup.
+if (flag("--list-pairings") || flag("--revoke-all")) {
+  const active = state.tokens.filter((token) => token.expiresAt > Date.now());
+  if (flag("--revoke-all")) {
+    state.tokens = [];
+    persistState();
+    console.log(`${active.length} appairage(s) révoqué(s). Les appareils devront resaisir un PIN.`);
+  } else {
+    console.log(`${active.length} appairage(s) actif(s) :`);
+    for (const token of active) {
+      const expires = new Date(token.expiresAt).toISOString().slice(0, 10);
+      console.log(`  ${token.clientName} (${token.clientId}) — expire le ${expires}`);
+    }
+    if (active.length === 0) console.log("  aucun");
+  }
+  process.exit(0);
+}
+
 function persistState() {
   const temp = `${statePath}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(temp, statePath);
 }
 
-const capabilities = filesEnabled ? ["files", "health"] : ["health"];
 const startedAt = Date.now();
+
+// ---------------------------------------------------------------------------
+// Remote control injection (chantier 2)
+// ---------------------------------------------------------------------------
+// Maps a RemoteKey wire name to a system-level input. Nothing is faked: if no
+// injector is available, `remote` is simply not advertised and the route 501s.
+const REMOTE_KEY_MAP = {
+  up: { xdotool: "Up", wtype: "Up", vk: 0x26 },
+  down: { xdotool: "Down", wtype: "Down", vk: 0x28 },
+  left: { xdotool: "Left", wtype: "Left", vk: 0x25 },
+  right: { xdotool: "Right", wtype: "Right", vk: 0x27 },
+  select: { xdotool: "Return", wtype: "Return", vk: 0x0d },
+  back: { xdotool: "Escape", wtype: "Escape", vk: 0x1b },
+  home: { xdotool: "Super_L", wtype: "Super_L", vk: 0x5b },
+  menu: { xdotool: "Menu", wtype: "Menu", vk: 0x5d },
+  play_pause: { xdotool: "XF86AudioPlay", wtype: "XF86AudioPlay", vk: 0xb3 },
+  volume_up: { xdotool: "XF86AudioRaiseVolume", wtype: "XF86AudioRaiseVolume", vk: 0xaf },
+  volume_down: { xdotool: "XF86AudioLowerVolume", wtype: "XF86AudioLowerVolume", vk: 0xae },
+  mute: { xdotool: "XF86AudioMute", wtype: "XF86AudioMute", vk: 0xad },
+  power: { xdotool: "XF86PowerOff", wtype: "XF86PowerOff", vk: 0x5f },
+  next: { xdotool: "XF86AudioNext", wtype: "XF86AudioNext", vk: 0xb0 },
+  previous: { xdotool: "XF86AudioPrev", wtype: "XF86AudioPrev", vk: 0xb1 },
+};
+
+function whichBinary(name) {
+  try {
+    const cmd = process.platform === "win32" ? "where" : "command -v";
+    execSync(`${cmd} ${name}`, { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function detectRemoteInjector() {
+  if (process.platform === "win32") return { type: "sendinput" };
+  if (process.platform === "darwin") return { type: "osascript" };
+  if (whichBinary("xdotool")) return { type: "xdotool" };
+  if (whichBinary("wtype")) return { type: "wtype" };
+  return null;
+}
+
+const remoteInjector = detectRemoteInjector();
+const remoteEnabled = remoteInjector !== null;
+const capabilities = ["health"];
+if (filesEnabled) capabilities.push("files");
+if (remoteEnabled) capabilities.push("remote");
 let filesReceived = 0;
 
 // ---------------------------------------------------------------------------
@@ -119,7 +223,24 @@ function isAuthorized(request) {
   const match = /^Bearer\s+(.+)$/i.exec(header);
   if (!match) return false;
   const digest = sha256(match[1].trim());
-  return state.tokenHashes.some((hash) => safeEqualHex(hash, digest));
+  const now = Date.now();
+  const index = state.tokens.findIndex((token) => safeEqualHex(token.hash, digest));
+  if (index < 0) return false;
+  const record = state.tokens[index];
+  if (record.expiresAt <= now) {
+    state.tokens.splice(index, 1);
+    persistState();
+    return false;
+  }
+  record.lastUsedAt = now;
+  return true;
+}
+
+function pruneExpiredTokens() {
+  const now = Date.now();
+  const before = state.tokens.length;
+  state.tokens = state.tokens.filter((token) => token.expiresAt > now);
+  if (state.tokens.length !== before) persistState();
 }
 
 setInterval(() => {
@@ -127,6 +248,7 @@ setInterval(() => {
   for (const [id, entry] of pending) {
     if (entry.expiresAt <= now) pending.delete(id);
   }
+  pruneExpiredTokens();
 }, 15_000).unref();
 
 // ---------------------------------------------------------------------------
@@ -238,6 +360,66 @@ async function receiveFile(request, response, rawName) {
 }
 
 // ---------------------------------------------------------------------------
+// Remote key injection
+// ---------------------------------------------------------------------------
+function injectRemoteKey(key) {
+  const mapping = REMOTE_KEY_MAP[key];
+  if (!mapping) throw new Error("touche inconnue");
+  const { type } = remoteInjector;
+  if (type === "xdotool") {
+    execFileSync("xdotool", ["key", "--clearmodifiers", mapping.xdotool], { stdio: "ignore" });
+    return;
+  }
+  if (type === "wtype") {
+    execFileSync("wtype", ["-k", mapping.wtype], { stdio: "ignore" });
+    return;
+  }
+  if (type === "sendinput") {
+    const script = `
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public class DhInput {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct INPUT { public uint type; public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+  [DllImport("user32.dll", SetLastError=true)]
+  public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+}
+'@
+Add-Type -TypeDefinition $code
+$inp = New-Object DhInput+INPUT
+$inp.type = 1
+$inp.ki.wVk = ${mapping.vk}
+$inp.ki.dwFlags = 0
+[DhInput]::SendInput(1, @($inp), [Runtime.InteropServices.Marshal]::SizeOf($inp)) | Out-Null
+$inp.ki.dwFlags = 2
+[DhInput]::SendInput(1, @($inp), [Runtime.InteropServices.Marshal]::SizeOf($inp)) | Out-Null
+`;
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    return;
+  }
+  if (type === "osascript") {
+    // Best-effort: map a few keys via System Events key code.
+    const osaMap = {
+      up: 126, down: 125, left: 123, right: 124, select: 36, back: 53,
+      home: 115, menu: 110, volume_up: 10, volume_down: 11, mute: 10,
+    };
+    const code = osaMap[key];
+    if (code === undefined) throw new Error("touche non supportée sur macOS");
+    execFileSync("osascript", ["-e", `tell application "System Events" to key code ${code}`], {
+      stdio: "ignore",
+    });
+    return;
+  }
+  throw new Error("injecteur inconnu");
+}
+
+// ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
 const server = http.createServer(async (request, response) => {
@@ -315,22 +497,51 @@ const server = http.createServer(async (request, response) => {
 
       pending.delete(payload.pairingId);
       const token = crypto.randomBytes(32).toString("base64url");
-      state.tokenHashes.push(sha256(token));
+      const issuedAt = Date.now();
+      // Rotation: a new pairing replaces the tokens previously issued to this client.
+      state.tokens = state.tokens.filter(
+        (record) => record.clientId !== entry.clientId && record.expiresAt > issuedAt,
+      );
+      state.tokens.push({
+        hash: sha256(token),
+        clientId: entry.clientId,
+        clientName: entry.clientName,
+        issuedAt,
+        expiresAt: issuedAt + TOKEN_TTL_MS,
+        lastUsedAt: null,
+      });
       persistState();
-      console.log(`[pair] « ${entry.clientName} » appairé.`);
+      console.log(
+        `[pair] « ${entry.clientName} » appairé (jeton valable ${TOKEN_TTL_MS / 86_400_000} jours).`,
+      );
       return sendJson(response, 200, { deviceId: state.id, token, capabilities });
     }
 
-    case "POST /dh/v1/remote":
+    case "POST /dh/v1/remote": {
       if (!isAuthorized(request)) {
         return fail(response, 401, "unauthorized", "Jeton d'appairage requis.");
       }
-      return fail(
-        response,
-        501,
-        "remote_unavailable",
-        "Cet agent n'implémente pas l'injection d'entrées système. Aucune commande simulée.",
-      );
+      if (!remoteEnabled) {
+        return fail(
+          response,
+          501,
+          "remote_unavailable",
+          "Cet agent n'implémente pas l'injection d'entrées système. Aucune commande simulée.",
+        );
+      }
+      const payload = await readJsonBody(request);
+      const key = typeof payload?.key === "string" ? payload.key.trim().toLowerCase() : "";
+      if (!REMOTE_KEY_MAP[key]) {
+        return fail(response, 400, "bad_request", `Touche inconnue : ${key || "(vide)"}.`);
+      }
+      try {
+        await injectRemoteKey(key);
+        return sendJson(response, 200, { ok: true, key });
+      } catch (error) {
+        console.warn(`[remote] échec d'injection (${key}) : ${error?.message ?? error}`);
+        return fail(response, 500, "remote_failed", `Injection impossible : ${error?.message ?? "erreur inconnue"}.`);
+      }
+    }
 
     case "PUT /dh/v1/files":
       if (!isAuthorized(request)) {
@@ -424,6 +635,7 @@ function interfaceBroadcasts() {
 // ---------------------------------------------------------------------------
 function shutdown(signal) {
   console.log(`\n[agent] arrêt (${signal}).`);
+  persistState();
   server.close();
   beaconSocket?.close();
   setTimeout(() => process.exit(0), 200).unref();

@@ -44,7 +44,11 @@ class RemoteRepositoryImpl @Inject constructor(
             val connector = registry.remoteConnector(device)
                 ?: throw ConnectorError.Unsupported("Aucune télécommande disponible pour cet appareil.")
             val token = tokenStore.tokenFor(deviceId)
-                ?: throw ConnectorError.Unauthorized("Aucun jeton local : réappairez l'appareil.")
+            if (token == null) {
+                // Nothing usable locally (never paired, revoked or expired): force a re-pair.
+                devices.setPairing(deviceId, PairingState.REJECTED, emptySet())
+                throw ConnectorError.Unauthorized("Jeton absent ou expiré : réappairez l'appareil.")
+            }
             connector.sendKey(LinkTarget(device.host, device.port), token, key)
             devices.recordEvent(
                 DeviceEvent(
@@ -91,7 +95,8 @@ class TransferRepositoryImpl @Inject constructor(
         }
         val token = tokenStore.tokenFor(deviceId)
         if (token == null) {
-            emit(TransferState.Failed("Jeton manquant : réappairez l'appareil."))
+            devices.setPairing(deviceId, PairingState.REJECTED, emptySet())
+            emit(TransferState.Failed("Jeton absent ou expiré : réappairez l'appareil."))
             return@flow
         }
         connector.upload(LinkTarget(device.host, device.port), token, payload).collect { state ->

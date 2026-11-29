@@ -17,6 +17,8 @@ data class CompanionServerInfo(
     val pendingPairingExpiresInSeconds: Int? = null,
     val requestsServed: Int = 0,
     val filesReceived: Int = 0,
+    /** Tokens issued to other devices that are still valid (not expired, not revoked). */
+    val activePairings: Int = 0,
     val lastError: String? = null,
 )
 
@@ -26,4 +28,10 @@ interface CompanionServerController {
     fun stop()
     /** Dismisses the pending PIN banner once the user has read it. */
     fun acknowledgePairing()
+
+    /** Re-reads the pairing count from storage (call when the settings screen opens). */
+    fun refreshPairings()
+
+    /** Local revocation of every token issued by the companion server. Returns how many were active. */
+    fun revokeAllPairings(): Int
 }

@@ -6,12 +6,11 @@ pertinent.
 
 ## 1. Télécommande
 
-- **Aucun agent livré n'injecte d'entrées système.** Le protocole `POST /dh/v1/remote` et l'écran
-  de télécommande sont complets côté client, et le connecteur DeviceHub Link ne déclare `remote`
-  que si l'appareil l'annonce. L'agent Node de référence et le serveur compagnon Android répondent
-  tous deux `501 remote_unavailable`, car simuler une touche serait mensonger. Une télécommande
-  réellement fonctionnelle nécessite un agent qui implémente l'injection (xdotool/uinput côté
-  Linux, SendInput côté Windows) : ce n'est pas fourni.
+- **Télécommande réelle côté agent Node uniquement.** L'agent Node injecte désormais les touches
+  via `xdotool`/`wtype` (Linux), `SendInput` (Windows) ou `osascript` (macOS) quand un injecteur est
+  disponible ; sinon `remote` n'est pas annoncé et la route répond `501 remote_unavailable`. Le
+  serveur compagnon Android n'injecte toujours pas d'entrées (pas de `remote`). Les autres
+  connecteurs (PlayStation, Android TV) restent en lecture seule.
 - **Android TV** : la télécommande n'est pas implémentée. Le protocole Google TV exige un
   appairage TLS avec certificats et des messages protobuf (Remote v2) ; DeviceHub se limite à la
   détection mDNS et à une sonde TCP réelle du port 6467. Le connecteur déclare uniquement
@@ -26,8 +25,10 @@ pertinent.
 
 - **HTTP en clair** : pas de TLS, pas de certificat, pas d'épinglage. Les jetons et les fichiers
   circulent en clair sur le LAN (voir `SECURITY.md`).
-- **Pas de rotation de jeton** : un jeton reste valide jusqu'au désappairage. Aucune expiration
-  automatique n'est appliquée.
+- **Rotation et expiration des jetons** : un jeton est désormais valide 30 jours, et un
+  ré-appairage du même client remplace son ancien jeton. La révocation locale (Android : Réglages
+  du serveur compagnon ; agent Node : `--revoke-all`) efface tous les jetons. Il n'y a toujours
+  pas de révocation à distance d'un jeton individuel depuis l'app.
 - **Pas de découverte inter-sous-réseaux** : mDNS et diffusion UDP restent locaux. Un appareil sur
   un VLAN différent doit être ajouté manuellement par adresse.
 - **Pas de mDNS sortant depuis Android** : l'app *écoute* mDNS mais n'enregistre pas son propre
@@ -53,9 +54,10 @@ pertinent.
 
 ## 4. Appairage et identité
 
-- **Pas de révocation à distance** : le désappairage est local. Si un jeton a fuité, il faut
-  désappairer côté récepteur (Android : Réglages du serveur compagnon ; agent Node : supprimer
-  `~/.devicehub/agent-state.json`).
+- **Révocation locale uniquement** : le désappairage est local. Si un jeton a fuité, il faut
+  désappairer côté récepteur (Android : Réglages du serveur compagnon ; agent Node :
+  `--revoke-all` ou suppression de `~/.devicehub/agent-state.json`). Il n'y a pas de révocation
+  à distance d'un seul jeton depuis l'app.
 - **Pas de comptes, pas de synchronisation** : chaque installation a sa propre identité ; aucune
   sauvegarde cloud, aucun partage d'appairage entre appareils.
 - **PIN à 6 chiffres** : suffisant avec 5 tentatives et 120 s, mais ce n'est pas une
@@ -84,9 +86,11 @@ pertinent.
 ## 7. Plateformes et qualité
 
 - **Android uniquement** pour l'application ; pas d'iOS, pas de client web, pas de client desktop.
-- **Aucun test instrumenté ni test UI** : les tests fournis sont JVM (domaine, protocole, routeur,
-  parsing PlayStation). Les écrans Compose, la base Room sur appareil et le service de premier plan
-  n'ont pas été exécutés sur un appareil physique dans cet environnement.
+- **Tests instrumentés de fumée** : quatre tests instrumentés existent désormais (base Room sur
+  appareil, stockage de jetons avec expiration/rotation/révocation, démarrage du service compagnon
+  avec sonde HTTP, navigation entre les onglets). Ils nécessitent un appareil ou un émulateur
+  API 36 et ne sont pas exécutés dans la CI. Les écrans Compose au-delà de la navigation, les
+  dialogs et les flux d'appairage n'ont pas de couverture instrumentée.
 - **Non testé sur matériel réel** : Android TV, PS4 et les agents Windows/Linux n'ont pas été
   validés sur du matériel dans cet environnement ; seuls les protocoles et les parseurs sont
   testés.

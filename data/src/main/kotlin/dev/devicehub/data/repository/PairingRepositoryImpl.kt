@@ -14,6 +14,7 @@ import dev.devicehub.domain.model.Reachability
 import dev.devicehub.domain.repository.DeviceRepository
 import dev.devicehub.domain.repository.DeviceTokenStore
 import dev.devicehub.domain.repository.PairingRepository
+import dev.devicehub.domain.security.PairingTokens
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineDispatcher
@@ -66,7 +67,11 @@ class PairingRepositoryImpl @Inject constructor(
                 clientId = identity.id,
                 clientName = identity.displayName,
             )
-            tokenStore.putToken(device.id, result.token)
+            tokenStore.putToken(
+                deviceId = device.id,
+                token = result.token,
+                expiresAt = System.currentTimeMillis() + PairingTokens.TOKEN_TTL_MS,
+            )
             val capabilities = if (result.capabilities.isNotEmpty()) {
                 result.capabilities
             } else {

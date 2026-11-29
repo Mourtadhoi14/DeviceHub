@@ -24,15 +24,38 @@ class AgentHttpServerTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private class Storage : AgentStorage {
-        private val hashes = mutableSetOf<String>()
-        override fun storeTokenHash(hash: String) { hashes += hash }
-        override fun hasTokenHash(hash: String) = hash in hashes
+        private val records = mutableListOf<dev.devicehub.domain.security.AgentToken>()
+
+        override fun storeToken(token: dev.devicehub.domain.security.AgentToken) {
+            records.removeAll { it.hash == token.hash }
+            records += token
+        }
+
+        override fun findToken(hash: String) = records.firstOrNull { it.hash == hash }
+        override fun touchToken(hash: String, usedAt: Long) = Unit
+        override fun revokeToken(hash: String) = revokeWhere { it.hash == hash }
+        override fun revokeClient(clientId: String) = revokeWhere { it.clientId == clientId }
+        override fun revokeAll(): Int {
+            val count = records.size
+            records.clear()
+            return count
+        }
+
+        override fun tokens(now: Long) = records.filterNot { it.isExpired(now) }
+        override fun pruneExpired(now: Long) = revokeWhere { it.isExpired(now) }
         override fun saveReceivedFile(fileName: String, content: ByteArray, senderId: String?): Long = content.size.toLong()
         override fun receivedFileCount() = 0
+
+        private fun revokeWhere(predicate: (dev.devicehub.domain.security.AgentToken) -> Boolean): Int {
+            val removed = records.count(predicate)
+            records.removeAll(predicate)
+            return removed
+        }
     }
 
     private class NoopEvents : AgentEvents {
         override fun onPairingRequested(pin: String, clientName: String, expiresInSeconds: Int) = Unit
+        override fun onPairingCompleted(clientName: String) = Unit
         override fun onFileReceived(fileName: String, bytes: Long) = Unit
     }
 

@@ -131,6 +131,19 @@ class SettingsViewModel @Inject constructor(
         serverController.acknowledgePairing()
     }
 
+    fun refreshPairings() = serverController.refreshPairings()
+
+    fun revokePairings() {
+        val revoked = serverController.revokeAllPairings()
+        local.value = local.value.copy(
+            message = if (revoked == 0) {
+                "Aucun appairage actif à révoquer."
+            } else {
+                "$revoked appairage(s) révoqué(s) : ces appareils devront resaisir un PIN."
+            },
+        )
+    }
+
     fun installPlugin(rawJson: String) {
         viewModelScope.launch {
             local.value = local.value.copy(busy = true)

@@ -50,4 +50,19 @@ class CompanionServerControllerImpl @Inject constructor(
     override fun acknowledgePairing() {
         stateHolder.update { it.copy(pendingPairingPin = null, pendingPairingExpiresInSeconds = null) }
     }
+
+    override fun refreshPairings() {
+        val active = runCatching {
+            AndroidAgentStorage(context).tokens(System.currentTimeMillis()).size
+        }.getOrDefault(stateHolder.state.value.activePairings)
+        stateHolder.update { it.copy(activePairings = active) }
+    }
+
+    override fun revokeAllPairings(): Int {
+        val revoked = runCatching {
+            AndroidAgentStorage(context).revokeAll()
+        }.getOrDefault(0)
+        stateHolder.update { it.copy(activePairings = 0) }
+        return revoked
+    }
 }

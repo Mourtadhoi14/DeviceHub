@@ -25,7 +25,7 @@ Hypothèse : le réseau local est *hostile* (Wi-Fi partagé, colocataires, appar
 | Balise/mDNS usurpé pour faire apparaître un faux appareil | Sans appairage, l'appareil reste inutilisable. Le PIN doit être lu sur l'appareil réel, ce qui révèle l'usurpation (aucun PIN n'apparaît côté légitime). |
 | Attaque par force brute du PIN | 6 chiffres, 5 tentatives, expiration à 120 s, demande détruite après échec. |
 | Vol du jeton en mémoire ou dans un fichier | Chiffré dans Android Keystore ; côté agent, digest uniquement. |
-| Rejeu d'un jeton volé | Accepté par conception (jeton porteur) : le vol du jeton équivaut à une compromission de l'appareil. Désappairer côté récepteur révoque l'accès. |
+| Rejeu d'un jeton volé | Accepté par conception (jeton porteur) : le vol du jeton équivaut à une compromission de l'appareil. Le jeton expire au bout de 30 jours et est révoqué par le ré-appairage du même client ; désappairer côté récepteur révoque l'accès immédiatement. |
 | Traversée de chemin lors d'un upload | Nom réduit à son composant final, `.`/`..` refusés, écriture confinée au dossier de réception. |
 | Épuisement de ressources (upload massif) | Limite de 512 Mio, streaming, fermeture du flux au-delà, pas de chargement complet en mémoire. |
 | Écoute passive du trafic | **Non protégé en v1** (HTTP clair) — voir §4. |
@@ -52,9 +52,9 @@ DeviceHub Link v1 circule en HTTP/1.1 sur le LAN. Conséquences :
   transferts ;
 - un attaquant actif peut intercepter un jeton au moment de l'appairage.
 
-Atténuations actuelles : réseau local de confiance, PIN éphémère, jetons à durée illimitée mais
-révocables, aucune donnée sensible stockée en clair. Une v2 devra introduire TLS avec épinglage de
-certificat ou une paire de clés par appareil ; ce n'est **pas** implémenté (voir
+Atténuations actuelles : réseau local de confiance, PIN éphémère, jetons à durée de vie limitée
+(30 jours) et révocables, aucune donnée sensible stockée en clair. Une v2 devra introduire TLS avec
+épinglage de certificat ou une paire de clés par appareil ; ce n'est **pas** implémenté (voir
 `LIMITATIONS.md`).
 
 ## 5. Serveur compagnon embarqué

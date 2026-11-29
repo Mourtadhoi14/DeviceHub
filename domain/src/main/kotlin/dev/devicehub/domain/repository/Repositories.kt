@@ -109,10 +109,20 @@ interface SettingsRepository {
     suspend fun update(transform: (AppSettings) -> AppSettings)
 }
 
-/** Local trusted-token storage; implementations must never expose tokens to the UI. */
+/**
+ * Local trusted-token storage; implementations must never expose tokens to the UI.
+ *
+ * Tokens carry an expiry ([expiresAt]) so a token the receiver would refuse is never presented:
+ * [tokenFor] returns `null` once the token is close to its hard expiry, and the device must be
+ * paired again.
+ */
 interface DeviceTokenStore {
-    suspend fun putToken(deviceId: String, token: String)
+    suspend fun putToken(deviceId: String, token: String, expiresAt: Long)
     suspend fun tokenFor(deviceId: String): String?
+
+    /** Hard expiry stored with the token, `null` when nothing is stored. */
+    suspend fun expiresAt(deviceId: String): Long?
+
     suspend fun remove(deviceId: String)
     suspend fun clear()
 }

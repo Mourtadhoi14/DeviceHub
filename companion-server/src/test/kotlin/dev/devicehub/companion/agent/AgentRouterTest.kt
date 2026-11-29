@@ -17,14 +17,50 @@ import org.junit.Test
 class AgentRouterTest {
 
     private class MemoryStorage : AgentStorage {
-        private val hashes = mutableSetOf<String>()
+        val records = mutableListOf<dev.devicehub.domain.security.AgentToken>()
         val files = mutableListOf<Pair<String, ByteArray>>()
 
-        override fun storeTokenHash(hash: String) {
-            hashes += hash
+        /** Test helper: registers a token issued "now" for 30 days. */
+        fun storeTokenHash(hash: String, clientId: String = "test-client") {
+            val now = System.currentTimeMillis()
+            storeToken(
+                dev.devicehub.domain.security.AgentToken(
+                    hash = hash,
+                    clientId = clientId,
+                    clientName = clientId,
+                    issuedAt = now,
+                    expiresAt = now + dev.devicehub.domain.security.PairingTokens.TOKEN_TTL_MS,
+                ),
+            )
         }
 
-        override fun hasTokenHash(hash: String): Boolean = hash in hashes
+        fun hasTokenHash(hash: String): Boolean = records.any { it.hash == hash }
+
+        override fun storeToken(token: dev.devicehub.domain.security.AgentToken) {
+            records.removeAll { it.hash == token.hash }
+            records += token
+        }
+
+        override fun findToken(hash: String) = records.firstOrNull { it.hash == hash }
+
+        override fun touchToken(hash: String, usedAt: Long) {
+            val index = records.indexOfFirst { it.hash == hash }
+            if (index >= 0) records[index] = records[index].copy(lastUsedAt = usedAt)
+        }
+
+        override fun revokeToken(hash: String): Int = revokeWhere { it.hash == hash }
+
+        override fun revokeClient(clientId: String): Int = revokeWhere { it.clientId == clientId }
+
+        override fun revokeAll(): Int {
+            val count = records.size
+            records.clear()
+            return count
+        }
+
+        override fun tokens(now: Long) = records.filterNot { it.isExpired(now) }
+
+        override fun pruneExpired(now: Long): Int = revokeWhere { it.isExpired(now) }
 
         override fun saveReceivedFile(fileName: String, content: ByteArray, senderId: String?): Long {
             files += fileName to content
@@ -32,14 +68,25 @@ class AgentRouterTest {
         }
 
         override fun receivedFileCount(): Int = files.size
+
+        private fun revokeWhere(predicate: (dev.devicehub.domain.security.AgentToken) -> Boolean): Int {
+            val removed = records.count(predicate)
+            records.removeAll(predicate)
+            return removed
+        }
     }
 
     private class RecordingEvents : AgentEvents {
         var pin: String? = null
         var files = 0
+        var pairedClient: String? = null
 
         override fun onPairingRequested(pin: String, clientName: String, expiresInSeconds: Int) {
             this.pin = pin
+        }
+
+        override fun onPairingCompleted(clientName: String) {
+            pairedClient = clientName
         }
 
         override fun onFileReceived(fileName: String, bytes: Long) {
@@ -218,6 +265,131 @@ class AgentRouterTest {
 
         val bad = HttpRequestParser.parse(ByteArrayInputStream("nonsense\r\n\r\n".toByteArray()))
         assertEquals(null, bad)
+    }
+
+    @Test
+    fun `an expired token is rejected and removed`() {
+        val storage = MemoryStorage()
+        var now = 1_000L
+        val router = AgentRouter(
+            identity = AgentIdentity("d1", "Agent", "linux", null),
+            storage = storage,
+            events = RecordingEvents(),
+            clock = { now },
+        )
+        val token = pairWith(router, storage, "client-a")
+        now += dev.devicehub.domain.security.PairingTokens.TOKEN_TTL_MS + 1
+
+        val response = router.handle(
+            request("PUT", LinkContract.PATH_FILES, body = "hello", token = token, query = mapOf("name" to "a.txt")),
+        )
+        assertEquals(401, response.status)
+        assertTrue(jsonBody(response).contains("token_expired"))
+        assertTrue(storage.records.isEmpty(), "an expired token must not linger in storage")
+    }
+
+    @Test
+    fun `a valid token still works before its expiry`() {
+        val storage = MemoryStorage()
+        var now = 1_000L
+        val router = AgentRouter(AgentIdentity("d1", "Agent", "linux", null), storage, RecordingEvents(), clock = { now })
+        val token = pairWith(router, storage, "client-a")
+        now += dev.devicehub.domain.security.PairingTokens.TOKEN_TTL_MS - 1_000
+
+        val response = router.handle(
+            request("PUT", LinkContract.PATH_FILES, body = "hello", token = token, query = mapOf("name" to "a.txt")),
+        )
+        assertEquals(201, response.status)
+        assertEquals(now, storage.records.single().lastUsedAt)
+    }
+
+    @Test
+    fun `re-pairing the same client rotates the token`() {
+        val storage = MemoryStorage()
+        val router = AgentRouter(AgentIdentity("d1", "Agent", "linux", null), storage, RecordingEvents())
+        val first = pairWith(router, storage, "client-a")
+        val second = pairWith(router, storage, "client-a")
+
+        assertTrue(first != second)
+        assertEquals(1, storage.records.size)
+        assertEquals(
+            401,
+            router.handle(
+                request("PUT", LinkContract.PATH_FILES, body = "x", token = first, query = mapOf("name" to "a.txt")),
+            ).status,
+        )
+        assertEquals(
+            201,
+            router.handle(
+                request("PUT", LinkContract.PATH_FILES, body = "x", token = second, query = mapOf("name" to "a.txt")),
+            ).status,
+        )
+    }
+
+    @Test
+    fun `tokens of different clients coexist and revocation only affects one client`() {
+        val storage = MemoryStorage()
+        val router = AgentRouter(AgentIdentity("d1", "Agent", "linux", null), storage, RecordingEvents())
+        val alpha = pairWith(router, storage, "client-a")
+        val beta = pairWith(router, storage, "client-b")
+        assertEquals(2, storage.tokens(System.currentTimeMillis()).size)
+
+        storage.revokeClient("client-a")
+        assertEquals(
+            401,
+            router.handle(
+                request("PUT", LinkContract.PATH_FILES, body = "x", token = alpha, query = mapOf("name" to "a.txt")),
+            ).status,
+        )
+        assertEquals(
+            201,
+            router.handle(
+                request("PUT", LinkContract.PATH_FILES, body = "x", token = beta, query = mapOf("name" to "b.txt")),
+            ).status,
+        )
+    }
+
+    @Test
+    fun `revoking every pairing stops all tokens`() {
+        val storage = MemoryStorage()
+        val router = AgentRouter(AgentIdentity("d1", "Agent", "linux", null), storage, RecordingEvents())
+        pairWith(router, storage, "client-a")
+        pairWith(router, storage, "client-b")
+
+        assertEquals(2, storage.revokeAll())
+        assertEquals(0, storage.tokens(System.currentTimeMillis()).size)
+        assertEquals(0, router.activeTokenCount)
+    }
+
+    /** Runs a full PIN pairing and returns the issued token. */
+    private fun pairWith(router: AgentRouter, storage: MemoryStorage, clientId: String): String {
+        val events = RecordingEvents()
+        val challengeResponse = router.handle(
+            request(
+                "POST",
+                LinkContract.PATH_PAIR_REQUEST,
+                LinkJson.encodeToString(LinkPairRequest.serializer(), LinkPairRequest(clientId, "Pixel")),
+            ),
+        )
+        assertEquals(200, challengeResponse.status)
+        val challenge = LinkJson.decodeFromString(LinkPairChallenge.serializer(), jsonBody(challengeResponse))
+        // The PIN is only shown on the receiver; the test reads the router's pending PIN instead.
+        val pin = router.latestPendingPin()
+        assertNotNull(pin)
+        val accepted = router.handle(
+            request(
+                "POST",
+                LinkContract.PATH_PAIR_CONFIRM,
+                LinkJson.encodeToString(
+                    LinkPairConfirm.serializer(),
+                    LinkPairConfirm(challenge.pairingId, pin, clientId, "Pixel"),
+                ),
+            ),
+        )
+        assertEquals(200, accepted.status)
+        val token = LinkJson.decodeFromString(LinkPairResult.serializer(), jsonBody(accepted)).token
+        assertTrue(storage.hasTokenHash(dev.devicehub.domain.security.PairingTokens.hashToken(token)))
+        return token
     }
 
     @Suppress("unused")

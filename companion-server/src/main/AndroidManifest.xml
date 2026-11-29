@@ -9,7 +9,7 @@
 
     <application>
         <service
-            android:name=".service.CompanionService"
+            android:name=".server.CompanionService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
     </application>
