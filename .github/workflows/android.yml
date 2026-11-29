@@ -26,11 +26,38 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # GitHub's ubuntu-latest images already ship an Android SDK and cmdline-tools;
+      # android-actions/setup-android@v3 fails here because it tries to install the
+      # removed "tools" package. Use the preinstalled SDK and add only what we need.
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::No preinstalled Android SDK found on this runner."
+            exit 1
+          fi
 
-      - name: Install SDK packages
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          elif [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            echo "cmdline-tools missing, downloading them into $SDK_ROOT"
+            CMDLINE_ZIP="$RUNNER_TEMP/cmdline-tools.zip"
+            curl -fsSL -o "$CMDLINE_ZIP" \
+              https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+            rm -rf "$RUNNER_TEMP/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            unzip -q "$CMDLINE_ZIP" -d "$RUNNER_TEMP/cmdline-tools"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            mv "$RUNNER_TEMP/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          # `yes` exits with SIGPIPE once sdkmanager stops reading; do not fail on that.
+          { yes | "$SDKMANAGER" --licenses >/dev/null 2>&1; } || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
       - name: JVM tests
         run: ./gradlew test --stacktrace
